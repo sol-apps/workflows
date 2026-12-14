@@ -346,8 +346,11 @@ jobs:
       # empties the dir (git drops empty dirs), and a "run only if files exist"
       # guard would SKIP the sync, leaving the deleted file live on prod forever.
       # We mkdir empty dirs and rsync --delete so removal actually propagates.
-      # Both dirs travel in ONE rsync call: one jail-lock acquisition, and hooks
-      # + their schema land together. Gated in shell rather than
+      # Each dir is its own destination, hooks first (the order one call used to
+      # give): rrsync 3.2.8 opens an existing destination for reading, and the
+      # instance dir <slug>/ gives sol only --x, so an rsync INTO <slug>/ is refused
+      # ("post-realpath open failed"). pb_hooks/ and pb_migrations/ are sol's own.
+      # Gated in shell rather than
       # `if: hashFiles(...)` — hashFiles proved unreliable for a single exact
       # path (returned '' with the file present).
       - name: Deploy PocketBase hooks + migrations
@@ -366,12 +369,14 @@ jobs:
           # can snapshot pb_data). Content comparison keeps unchanged files
           # untouched, so schema-only deploys are applied by pb-migrate alone,
           # in the right snapshot-then-apply order.
-          for i in 1 2 3 4 5; do
-            rsync -rlptz --checksum --delete \
-              -e "ssh -i ~/.ssh/hooks_key -o StrictHostKeyChecking=yes" \
-              ./pb_hooks ./pb_migrations "sol@${{ secrets.SERVER_IP }}:${{ github.event.repository.name }}/" \
-              && exit 0
-            echo "server-side rsync attempt $i failed; retrying in $((i*3))s"
-            sleep $((i*3))
+          for dir in pb_hooks pb_migrations; do
+            for i in 1 2 3 4 5 0; do
+              [ "$i" = 0 ] && exit 1
+              rsync -rlptz --checksum --delete \
+                -e "ssh -i ~/.ssh/hooks_key -o StrictHostKeyChecking=yes" \
+                "./$dir/" "sol@${{ secrets.SERVER_IP }}:${{ github.event.repository.name }}/$dir/" \
+                && break
+              echo "server-side rsync of $dir attempt $i failed; retrying in $((i*3))s"
+              sleep $((i*3))
+            done
           done
-          exit 1
